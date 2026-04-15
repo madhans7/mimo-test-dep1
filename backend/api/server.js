@@ -1,162 +1,155 @@
 require("dotenv").config();
-
 const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
-const { open } = require("sqlite");
-const sqlite3 = require("sqlite3");
 const multer = require("multer");
 const { PDFDocument } = require("pdf-lib");
 const { v4: uuidv4 } = require("uuid");
 const axios = require("axios");
-
-// ✅ NEW IMPORTS
-const libre = require("libreoffice-convert");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const libre = require("libreoffice-convert");
 const { promisify } = require("util");
+const { OAuth2Client } = require("google-auth-library");
+const crypto = require("crypto");
 
 const libreConvert = promisify(libre.convert);
+const { db, bucket } = require("./firebase");
 
-// ================= CASHFREE =================
-const CASHFREE_APP_ID = process.env.CASHFREE_APP_ID;
-const CASHFREE_SECRET_KEY = process.env.CASHFREE_SECRET_KEY;
-const CASHFREE_BASE_URL = "https://sandbox.cashfree.com/pg";
-const API_VERSION = "2025-01-01";
-
-const cashfreeHeaders = {
-  "Content-Type": "application/json",
-  "x-client-id": CASHFREE_APP_ID,
-  "x-client-secret": CASHFREE_SECRET_KEY,
-  "x-api-version": API_VERSION,
-};
-
+// ================= APP =================
 const app = express();
 app.use(express.json({ limit: "100mb" }));
-app.use(express.urlencoded({ limit: "100mb", extended: true }));
 app.use(cors());
-
+app.use(express.json());
 const upload = multer({ storage: multer.memoryStorage() });
+const SECRET_KEY = process.env.JWT_SECRET;
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-let db = null;
-const SECRET_KEY = process.env.JWT_SECRET || "MY_SECRET_KEY";
+// ================= CASHFREE =================
+const CASHFREE_BASE_URL = "https://sandbox.cashfree.com/pg";
+const cashfreeHeaders = {
+  "Content-Type": "application/json",
+  "x-client-id": process.env.CASHFREE_APP_ID,
+  "x-client-secret": process.env.CASHFREE_SECRET_KEY,
+  "x-api-version": "2025-01-01",
+};
 
-// ================= PAGE COUNT FUNCTION =================
+// ================= AUTH MIDDLEWARE =================
+const authenticateToken = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.split(" ")[1];
+
+  if (!token) {
+    console.error("❌ No token. Authorization header:", authHeader);
+    return res.status(401).send("Token missing");
+  }
+
+  jwt.verify(token, SECRET_KEY, (err, decoded) => {
+    if (err) {
+      console.error("❌ JWT verify error:", err.message);
+      return res.status(403).send("Invalid token");
+    }
+
+    // DEBUG — shows what is inside your token so we can diagnose issues
+    console.log("🔍 Decoded token payload:", JSON.stringify(decoded));
+
+    // Supports { userId }, { id }, or { user: { id } } shaped tokens
+    const userId = decoded.userId || decoded.id || decoded.user?.id;
+
+    if (!userId) {
+      console.error("❌ No userId found in token. Payload:", JSON.stringify(decoded));
+      return res.status(403).send("Invalid token payload");
+    }
+
+    req.user = { ...decoded, userId };
+    next();
+  });
+};
+
+// ================= PAGE COUNT =================
 const getPageCount = async (file) => {
+  let tempInput;
+
   try {
-    // ✅ If PDF → direct
     if (file.mimetype === "application/pdf") {
-      const pdfDoc = await PDFDocument.load(file.buffer, { ignoreEncryption: true });
+      const pdfDoc = await PDFDocument.load(file.buffer);
       return pdfDoc.getPageCount();
     }
 
-    // ✅ Convert any file → PDF
     const ext = file.originalname.split(".").pop();
-    const tempInput = path.join(os.tmpdir(), `${Date.now()}.${ext}`);
-    const tempOutput = path.join(os.tmpdir(), `${Date.now()}.pdf`);
+    tempInput = path.join(os.tmpdir(), `${Date.now()}.${ext}`);
 
     fs.writeFileSync(tempInput, file.buffer);
 
-    const pdfBuf = await libreConvert(fs.readFileSync(tempInput), ".pdf", undefined);
-    fs.writeFileSync(tempOutput, pdfBuf);
+    const pdfBuf = await libreConvert(
+      fs.readFileSync(tempInput),
+      ".pdf",
+      undefined
+    );
 
     const pdfDoc = await PDFDocument.load(pdfBuf);
-    const pages = pdfDoc.getPageCount();
+    return pdfDoc.getPageCount();
 
-    // cleanup
-    fs.unlinkSync(tempInput);
-    fs.unlinkSync(tempOutput);
-
-    return pages;
   } catch (err) {
-    console.warn("Conversion failed, defaulting to 1 page:", err.message);
+    console.error("Page count error:", err);
     return 1;
+
+  } finally {
+    if (tempInput && fs.existsSync(tempInput)) {
+      fs.unlinkSync(tempInput);
+    }
   }
 };
 
-// ================= DB =================
-const initializeDB = async () => {
-  db = await open({ filename: "mimo.db", driver: sqlite3.Database });
-
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS user (
-      id TEXT PRIMARY KEY,
-      username TEXT UNIQUE,
-      password TEXT,
-      email TEXT,
-      mobileNumber TEXT
-    );
-    CREATE TABLE IF NOT EXISTS files (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id TEXT,
-      file_name TEXT,
-      file_data BLOB,
-      status TEXT,
-      page_count INTEGER,
-      order_id TEXT,
-      token TEXT
-    );
-    CREATE TABLE IF NOT EXISTS transactions (
-      id TEXT PRIMARY KEY,
-      user_id TEXT,
-      order_id TEXT,
-      amount REAL,
-      status TEXT
-    );
-  `);
-};
-
-// ================= AUTH =================
-const authenticateToken = (req, res, next) => {
-  const token = req.headers.authorization?.split(" ")[1];
-  if (!token) return res.status(401).send("Token missing");
-
-  jwt.verify(token, SECRET_KEY, (err, user) => {
-    if (err) return res.status(403).send("Invalid token");
-    req.user = user;
-    next();
-  });
+// ================= STORAGE =================
+const uploadToStorage = async (file) => {
+  const fileName = `files/${Date.now()}_${file.originalname}`;
+  const fileUpload = bucket.file(fileName);
+  await fileUpload.save(file.buffer);
+  return `https://storage.googleapis.com/${bucket.name}/${fileName}`;
 };
 
 // ================= REGISTER =================
 app.post("/register", async (req, res) => {
   try {
     const { username, password, email, mobileNumber } = req.body;
-
-    if (!username || !password || !email || !mobileNumber)
-      return res.status(400).send("All fields are required");
-
-    const existing = await db.get(`SELECT * FROM user WHERE username=?`, [username]);
-    if (existing) return res.status(400).send("User already exists");
-
-    const hashed = await bcrypt.hash(password, 10);
-
-    await db.run(
-      `INSERT INTO user VALUES (?, ?, ?, ?, ?)`,
-      [uuidv4(), username, hashed, email, mobileNumber]
-    );
-
-    res.send("User created successfully");
+    const existing = await db.collection("users").where("email", "==", email).get();
+    if (!existing.empty) {
+      return res.status(400).send("User already exists");
+    }
+    const hashedPassword = await bcrypt.hash(password, 10);
+    await db.collection("users").add({
+      id: uuidv4(),
+      username,
+      password: hashedPassword,
+      email,
+      mobileNumber,
+      googleUser: false,
+    });
+    res.send("Registered successfully");
   } catch (err) {
     console.error(err);
-    res.status(500).send("Registration failed");
+    res.status(500).send("Error registering user");
   }
 });
 
 // ================= LOGIN =================
 app.post("/login", async (req, res) => {
   try {
-    const { username, password } = req.body;
-
-    const user = await db.get(`SELECT * FROM user WHERE username=?`, [username]);
-    if (!user) return res.status(400).send("User not found");
-
+    const { email, password } = req.body;
+    const snapshot = await db.collection("users").where("email", "==", email).get();
+    if (snapshot.empty) return res.status(400).send("User not found");
+    const doc = snapshot.docs[0];
+    const user = doc.data();
+    if (user.googleUser) return res.status(400).send("Use Google login");
     const valid = await bcrypt.compare(password, user.password);
     if (!valid) return res.status(400).send("Wrong password");
-
-    const token = jwt.sign({ userId: user.id }, SECRET_KEY);
+    // Fall back to Firestore doc ID if custom id field is missing
+    const userId = user.id || doc.id;
+    if (!userId) return res.status(500).send("User ID missing in database");
+    const token = jwt.sign({ userId }, SECRET_KEY);
     res.json({ jwtToken: token });
   } catch (err) {
     console.error(err);
@@ -164,34 +157,230 @@ app.post("/login", async (req, res) => {
   }
 });
 
+// ================= GOOGLE LOGIN =================
+app.post("/google-login", async (req, res) => {
+  try {
+    const { token } = req.body;
+    if (!token) return res.status(400).send("Token missing");
+    const ticket = await googleClient.verifyIdToken({
+      idToken: token,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+    const payload = ticket.getPayload();
+    const email = payload.email;
+    const name = payload.name;
+    const snapshot = await db.collection("users").where("email", "==", email).get();
+    let userId;
+    if (snapshot.empty) {
+      userId = uuidv4();
+      await db.collection("users").add({
+        id: userId,
+        username: name,
+        email,
+        password: null,
+        mobileNumber: "",
+        googleUser: true,
+      });
+    } else {
+      const doc = snapshot.docs[0];
+      // Fall back to Firestore doc ID if custom id field is missing
+      userId = doc.data().id || doc.id;
+    }
+    if (!userId) return res.status(500).send("User ID missing in database");
+    const jwtToken = jwt.sign({ userId }, SECRET_KEY);
+    res.json({ jwtToken, name, email });
+  } catch (err) {
+    console.error(err);
+    res.status(401).send("Google login failed");
+  }
+});
+
+// ================= ONBOARDING =================
+app.post("/onboarding", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { username } = req.body;
+    if (!username) return res.status(400).send("Name required");
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    await snapshot.docs[0].ref.update({ username, onboardingCompleted: true });
+    res.send("Onboarding complete");
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed onboarding");
+  }
+});
+
+// ================= USER =================
+app.get("/mimo/user", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    const user = snapshot.docs[0].data();
+    res.json({ name: user.username, email: user.email });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Error fetching user");
+  }
+});
+
+// ================= PROFILE =================
+app.get("/profile", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    const user = snapshot.docs[0].data();
+    res.json({
+      username: user.username,
+      email: user.email,
+      mobileNumber: user.mobileNumber,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed to fetch profile");
+  }
+});
+
+app.put("/profile", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { username, mobileNumber } = req.body;
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    await snapshot.docs[0].ref.update({ username, mobileNumber });
+    res.send("Profile updated");
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Update failed");
+  }
+});
+
+// ================= SETTINGS =================
+app.post("/settings", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const settings = req.body;
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    await snapshot.docs[0].ref.update({ settings });
+    res.send("Settings saved");
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed to save settings");
+  }
+});
+
+app.get("/settings", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    const user = snapshot.docs[0].data();
+    res.json(user.settings || {});
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed to fetch settings");
+  }
+});
+
+// ================= COINS =================
+app.get("/mimo/coins", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const snapshot = await db.collection("users").where("id", "==", userId).get();
+    if (snapshot.empty) return res.status(404).send("User not found");
+    const user = snapshot.docs[0].data();
+    const coins = user.mimoCoins || { balance: 0, totalEarned: 0, totalUsed: 0 };
+    res.json({
+      balance: coins.balance,
+      totalEarned: coins.totalEarned,
+      totalUsed: coins.totalUsed,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Error fetching coins" });
+  }
+});
+
+app.post("/payment-success", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const now = new Date();
+
+    const snapshot = await db
+      .collection("printJobs")
+      .where("userId", "==", userId)
+      .where("status", "==", "pending")
+      .get();
+
+    if (snapshot.empty) {
+      return res.status(400).json({ error: "No pending jobs found" });
+    }
+
+    // ✅ GENERATE ONLY ONCE HERE
+    const printCode = Math.floor(1000 + Math.random() * 9000).toString();
+    const expiresAt = new Date(now.getTime() + 12 * 60 * 60 * 1000);
+
+    const batch = db.batch();
+
+    snapshot.forEach((doc) => {
+      batch.update(doc.ref, {
+        status: "paid",
+        printCode,                 // ✅ SAME CODE FOR ALL FILES
+        codeCreatedAt: now,
+        codeExpiresAt: expiresAt,
+        isPrinted: false,
+        printerStatus: "ready",
+      });
+    });
+
+    await batch.commit();
+
+    res.json({
+      message: "Payment success",
+      printCode,   // ✅ RETURN TO FRONTEND
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Payment update failed" });
+  }
+});
+
 // ================= UPLOAD =================
 app.post("/upload", authenticateToken, upload.array("files"), async (req, res) => {
   try {
     const userId = req.user.userId;
+    if (!userId) return res.status(401).send("User ID missing from token");
+
+    // Clear old pending jobs
+    const oldJobs = await db
+      .collection("printJobs")
+      .where("userId", "==", userId)
+      .where("status", "==", "pending")
+      .get();
+    for (let doc of oldJobs.docs) {
+      await doc.ref.delete();
+    }
+
     let totalPages = 0;
-
-    // delete old pending
-    await db.run(
-      `DELETE FROM files WHERE user_id=? AND status='pending'`,
-      [userId]
-    );
-
     for (let file of req.files) {
-      // ✅ ONLY CHANGE HERE
-      let pages = await getPageCount(file);
-
+      const pages = await getPageCount(file);
       totalPages += pages;
-
-      await db.run(
-        `INSERT INTO files (user_id, file_name, file_data, status, page_count)
-         VALUES (?, ?, ?, 'pending', ?)`,
-        [userId, file.originalname, file.buffer, pages]
-      );
+      const fileUrl = await uploadToStorage(file);
+      await db.collection("printJobs").add({
+        userId,
+        fileName: file.originalname,
+        fileUrl,
+        status: "pending",
+        pageCount: pages,
+        createdAt: new Date(),
+      });
     }
 
     const amount = Number((totalPages * 2.3).toFixed(2));
-    console.log(`Upload: ${totalPages} pages = ₹${amount}`);
-
     res.json({ totalPages, amount });
   } catch (err) {
     console.error(err);
@@ -204,20 +393,18 @@ app.post("/create-order", authenticateToken, async (req, res) => {
   try {
     const userId = req.user.userId;
 
-    const user = await db.get(`SELECT * FROM user WHERE id=?`, [userId]);
-    if (!user) return res.status(400).send("User not found");
+    const jobsSnapshot = await db
+      .collection("printJobs")
+      .where("userId", "==", userId)
+      .where("status", "==", "pending")
+      .get();
 
-    const files = await db.all(
-      `SELECT * FROM files WHERE user_id=? AND status='pending'`,
-      [userId]
-    );
+    if (jobsSnapshot.empty) return res.status(400).send("No pending jobs");
 
-    if (files.length === 0)
-      return res.status(400).send("No pending files");
+    let totalPages = 0;
+    jobsSnapshot.forEach((doc) => { totalPages += doc.data().pageCount; });
 
-    let amount = files.reduce((sum, f) => sum + f.page_count * 2.3, 0);
-    amount = Number(amount.toFixed(2));
-
+    const amount = Number((totalPages * 2.3).toFixed(2));
     const orderId = "order_" + Date.now();
 
     const response = await axios.post(
@@ -228,22 +415,20 @@ app.post("/create-order", authenticateToken, async (req, res) => {
         order_currency: "INR",
         customer_details: {
           customer_id: userId,
-          customer_email: user.email,
-          customer_phone: user.mobileNumber,
+          customer_email: "user@email.com",
+          customer_phone: "9999999999",
         },
       },
       { headers: cashfreeHeaders }
     );
 
-    await db.run(
-      `INSERT INTO transactions VALUES (?, ?, ?, ?, 'pending')`,
-      [uuidv4(), userId, orderId, amount]
-    );
-
-    await db.run(
-      `UPDATE files SET order_id=? WHERE user_id=? AND status='pending'`,
-      [orderId, userId]
-    );
+    await db.collection("orders").add({
+      orderId,
+      userId,
+      amount,
+      status: "CREATED",
+      createdAt: new Date(),
+    });
 
     res.json({
       orderId,
@@ -256,63 +441,332 @@ app.post("/create-order", authenticateToken, async (req, res) => {
   }
 });
 
-// ================= VERIFY =================
-const generateToken = () =>
-  Math.floor(100000 + Math.random() * 900000).toString();
-
-app.post("/verify", authenticateToken, async (req, res) => {
+// ================= VERIFY PAYMENT =================
+app.get("/verify-payment/:orderId", async (req, res) => {
   try {
-    const { orderId } = req.body;
-
+    const { orderId } = req.params;
     const response = await axios.get(
       `${CASHFREE_BASE_URL}/orders/${orderId}`,
       { headers: cashfreeHeaders }
     );
-
-    if (response.data.order_status === "PAID") {
-      const token = generateToken();
-
-      await db.run(
-        `UPDATE files SET status='paid', token=? WHERE order_id=?`,
-        [token, orderId]
-      );
-
-      await db.run(
-        `UPDATE transactions SET status='paid' WHERE order_id=?`,
-        [orderId]
-      );
-
-      return res.json({ success: true, token });
-    }
-
-    res.json({ success: false });
+    res.json({ order_status: response.data.order_status });
   } catch (err) {
     console.error(err);
     res.status(500).send("Verification failed");
   }
 });
 
-// ================= PRINT =================
-app.get("/print/:token", async (req, res) => {
+// ================= CASHFREE WEBHOOK =================
+app.post("/cashfree-webhook", express.raw({ type: "application/json" }), async (req, res) => {
   try {
-    const files = await db.all(
-      `SELECT file_name, page_count FROM files WHERE token=?`,
-      [req.params.token]
-    );
+    const rawBody = req.body.toString("utf8");
+    const receivedSignature = req.headers["x-webhook-signature"];
+    const timestamp = req.headers["x-webhook-timestamp"];
 
-    if (files.length === 0)
-      return res.status(404).send("Invalid token");
+    if (receivedSignature && timestamp) {
+      const signedPayload = timestamp + rawBody;
+      const expectedSignature = crypto
+        .createHmac("sha256", process.env.CASHFREE_SECRET_KEY)
+        .update(signedPayload)
+        .digest("base64");
+      if (receivedSignature !== expectedSignature) {
+        console.warn("Webhook signature mismatch");
+        return res.status(403).send("Invalid signature");
+      }
+    }
 
-    res.json(files);
+    const event = JSON.parse(rawBody);
+
+    if (event.type === "PAYMENT_SUCCESS_WEBHOOK") {
+      const orderId = event.data.order.order_id;
+      const userId = event.data.customer_details.customer_id;
+
+      const orders = await db.collection("orders").where("orderId", "==", orderId).get();
+      const orderBatch = db.batch();
+      orders.forEach((doc) => orderBatch.update(doc.ref, { status: "PAID" }));
+      await orderBatch.commit();
+
+      const jobs = await db
+        .collection("printJobs")
+        .where("userId", "==", userId)
+        .where("status", "==", "pending")
+        .get();
+      const jobsBatch = db.batch();
+      jobs.forEach((doc) => jobsBatch.update(doc.ref, { status: "paid" }));
+      await jobsBatch.commit();
+    }
+
+    res.sendStatus(200);
   } catch (err) {
     console.error(err);
-    res.status(500).send("Failed");
+    res.sendStatus(500);
   }
 });
 
+// ================= GENERATE PRINT CODE =================
+app.get("/generate-print-code", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+
+    const snapshot = await db
+      .collection("printJobs")
+      .where("userId", "==", userId)
+      .where("status", "==", "paid")
+      .limit(1)
+      .get();
+
+    if (snapshot.empty) {
+      return res.status(400).json({ error: "No paid jobs found" });
+    }
+
+    const data = snapshot.docs[0].data();
+
+    res.json({
+      printCode: data.printCode,
+      expiresAt: data.codeExpiresAt,
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to fetch print code" });
+  }
+});
+// ================= PRINT BY CODE =================
+app.post("/get-documents-by-code", async (req, res) => {
+  try {
+    const { printCode } = req.body;
+    const now = new Date();
+
+    if (!printCode) {
+      return res.status(400).json({ error: "Print code required" });
+    }
+
+    const snapshot = await db
+      .collection("printJobs")
+      .where("printCode", "==", printCode)
+      .where("status", "==", "paid")
+      .get();
+
+    if (snapshot.empty) {
+      return res.status(404).json({ error: "Invalid code" });
+    }
+
+    const validDocs = [];
+
+    // ✅ FIX: define firstDoc FIRST
+    const firstDoc = snapshot.docs[0].data();
+    const userId = firstDoc.userId;
+
+    // 🔥 fetch user
+    let userName = "User";
+
+    if (userId) {
+      const userSnap = await db
+        .collection("users")
+        .where("id", "==", userId)
+        .limit(1)
+        .get();
+
+      if (!userSnap.empty) {
+        userName = userSnap.docs[0].data().username;
+      }
+    }
+
+    for (const doc of snapshot.docs) {
+      const data = doc.data();
+
+      // ❌ Expired
+      if (data.codeExpiresAt && new Date(data.codeExpiresAt) < now) {
+        await doc.ref.update({
+          printCode: null,
+          codeExpiresAt: null,
+          status: "expired",
+          printerStatus: "Expired"
+        });
+        continue;
+      }
+
+      // ❌ Already printed
+      if (data.isPrinted) continue;
+
+      validDocs.push({
+        id: doc.id,
+        file: data.fileName, // ✅ FIX (you used wrong key before)
+        copies: data.copies || 1,
+        url: data.fileUrl,
+      });
+
+      // 🔄 Mark as printing
+      await doc.ref.update({
+        printerStatus: "printing",
+        status: "printing",
+      });
+    }
+
+    if (validDocs.length === 0) {
+      return res.status(400).json({
+        error: "Print code expired. Please generate a new one.",
+      });
+    }
+
+    res.json({
+      documents: validDocs,
+      userName, // ✅ now works
+    });
+
+  } catch (err) {
+    console.error("❌ SERVER ERROR:", err);
+    res.status(500).json({ error: "Failed to fetch documents" });
+  }
+});
+
+
+// ================= PRINT HISTORY =================
+app.get("/print-history", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const snapshot = await db
+      .collection("printJobs")
+      .where("userId", "==", userId)
+      .get();
+
+    const history = snapshot.docs.map((doc) => {
+  const data = doc.data();
+
+  let printerStatus = data.printerStatus || "Pending";
+
+  if (!data.printerStatus) {
+    if (data.status === "pending") printerStatus = "Pending Payment";
+    else if (data.status === "paid") printerStatus = "Ready to Print";
+    else if (data.status === "completed") printerStatus = "Completed";
+    else if (data.status === "expired") printerStatus = "Expired";
+  }
+
+  return {
+    id: doc.id,
+    file: data.fileName,
+    details: `${data.pageCount} pages`,
+    cost: `₹${(data.pageCount * 2.3).toFixed(2)}`,
+    status: data.status,
+    printerStatus,                 // ✅ ADD THIS
+    printCode: data.printCode || "-",
+    date: data.createdAt
+      ? new Date(data.createdAt.toDate()).toLocaleString()
+      : "N/A",
+  };
+});
+
+    res.json(history);
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed to fetch history");
+  }
+});
+
+// ================= PRINT SUMMARY =================
+app.get("/print-summary", authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const snapshot = await db
+      .collection("printJobs")
+      .where("userId", "==", userId)
+      .where("status", "==", "printing")
+      .get();
+
+    const totalPrints = snapshot.size;
+    let totalPages = 0;
+    let totalAmount = 0;
+
+    snapshot.forEach((doc) => {
+      const data = doc.data();
+      totalPages += data.pageCount || 0;
+      totalAmount += (data.pageCount || 0) * 2.3;
+    });
+
+    res.json({
+      totalPrints,
+      totalPages,
+      totalAmount: Number(totalAmount.toFixed(2)),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send("Failed to fetch summary");
+  }
+});
+
+app.post("/mark-printed", async (req, res) => {
+  try {
+    const { printCode } = req.body;
+
+    if (!printCode) {
+      return res.status(400).json({ error: "Print code required" });
+    }
+
+    const snapshot = await db
+      .collection("printJobs")
+      .where("printCode", "==", printCode)
+      .get();
+
+    if (snapshot.empty) {
+      return res.status(404).json({ error: "No jobs found" });
+    }
+
+    const batch = db.batch();
+
+    snapshot.docs.forEach((doc) => {
+      batch.update(doc.ref, {
+        isPrinted: true,
+        printerStatus: "completed",
+        status: "completed",
+      });
+    });
+
+    await batch.commit();
+
+    res.json({ message: "Print completed successfully" });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to update print status" });
+  }
+});
+
+
+// Test route
+app.get("/download/:id", async (req, res) => {
+  try {
+    const docId = req.params.id;
+
+    const docSnap = await db.collection("printJobs").doc(docId).get();
+
+    if (!docSnap.exists) {
+      return res.status(404).send("File not found");
+    }
+
+    const data = docSnap.data();
+
+    // 🔥 EXTRACT FILE PATH FROM URL
+    const filePath = data.fileUrl.split(`${bucket.name}/`)[1];
+
+    const file = bucket.file(filePath);
+
+    // 🔥 DOWNLOAD FROM FIREBASE STORAGE
+    const [fileBuffer] = await file.download();
+
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${data.fileName}"`
+    );
+    res.setHeader("Content-Type", "application/pdf");
+
+    res.send(fileBuffer);
+
+  } catch (err) {
+    console.error("❌ DOWNLOAD ERROR:", err);
+    res.status(500).send("Download failed");
+  }
+});
 // ================= START =================
-initializeDB().then(() => {
-  app.listen(3000, () => {
-    console.log("✅ Server running on http://localhost:3000");
-  });
+app.listen(process.env.PORT || 3000, () => {
+  console.log("🚀 Server running");
 });
